@@ -8,12 +8,34 @@ use OpenApi\Attributes as OA;
     path: '/events',
     tags: ['Events'],
     summary: 'List events',
+    parameters: [
+        new OA\Parameter(
+            name: 'date_from',
+            in: 'query',
+            schema: new OA\Schema(type: 'string', format: 'date'),
+            example: '2027-05-01'
+        ),
+        new OA\Parameter(
+            name: 'place_id',
+            in: 'query',
+            schema: new OA\Schema(type: 'integer', minimum: 1),
+            example: 1
+        ),
+        new OA\Parameter(
+            name: 'upcoming',
+            in: 'query',
+            description: 'Set to 1 to return events from today onward.',
+            schema: new OA\Schema(type: 'integer', enum: [0, 1]),
+            example: 1
+        ),
+    ],
     responses: [
         new OA\Response(
             response: 200,
             description: 'Events returned.',
             content: new OA\JsonContent(ref: '#/components/schemas/EventListResponse')
         ),
+        new OA\Response(response: 400, ref: '#/components/responses/BadRequest'),
         new OA\Response(response: 500, ref: '#/components/responses/InternalServerError'),
     ]
 )]

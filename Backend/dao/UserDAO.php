@@ -31,4 +31,32 @@ final class UserDAO extends BaseDAO
 
         return (int) $statement->fetchColumn();
     }
+
+    public function beginTransaction(): void
+    {
+        $this->pdo->beginTransaction();
+    }
+
+    public function commit(): void
+    {
+        $this->pdo->commit();
+    }
+
+    public function rollBack(): void
+    {
+        if ($this->pdo->inTransaction()) {
+            $this->pdo->rollBack();
+        }
+    }
+
+    public function getAdminIdsForUpdate(): array
+    {
+        $sql = 'SELECT `id` FROM `users` WHERE `role` = :role ORDER BY `id` ASC';
+        if ($this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            $sql .= ' FOR UPDATE';
+        }
+
+        $statement = $this->execute($sql, ['role' => 'admin']);
+        return array_map('intval', $statement->fetchAll(PDO::FETCH_COLUMN));
+    }
 }

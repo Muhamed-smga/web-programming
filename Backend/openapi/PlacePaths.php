@@ -8,12 +8,27 @@ use OpenApi\Attributes as OA;
     path: '/places',
     tags: ['Places'],
     summary: 'List places',
+    parameters: [
+        new OA\Parameter(
+            name: 'category_id',
+            in: 'query',
+            schema: new OA\Schema(type: 'integer', minimum: 1),
+            example: 1
+        ),
+        new OA\Parameter(
+            name: 'search',
+            in: 'query',
+            schema: new OA\Schema(type: 'string', maxLength: 255),
+            example: 'coffee'
+        ),
+    ],
     responses: [
         new OA\Response(
             response: 200,
             description: 'Places returned.',
             content: new OA\JsonContent(ref: '#/components/schemas/PlaceListResponse')
         ),
+        new OA\Response(response: 400, ref: '#/components/responses/BadRequest'),
         new OA\Response(response: 500, ref: '#/components/responses/InternalServerError'),
     ]
 )]

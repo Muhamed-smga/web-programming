@@ -7,15 +7,23 @@ use Sarajevo2B\Backend\DAO\PlaceDAO;
 final class PlaceService
 {
     private PlaceDAO $dao;
+    private Logger $logger;
 
-    public function __construct(PlaceDAO $dao)
+    public function __construct(PlaceDAO $dao, Logger $logger)
     {
         $this->dao = $dao;
+        $this->logger = $logger;
     }
 
-    public function getAll(): array
+    public function getAll(array $filters = []): array
     {
-        return $this->dao->getAll();
+        $categoryId = Input::queryPositiveInt($filters, 'category_id');
+        $search = Input::string($filters, 'search', 255);
+        if ($search === '') {
+            $search = null;
+        }
+
+        return $this->dao->getFiltered($categoryId, $search);
     }
 
     public function getById(int $id): array
@@ -23,7 +31,7 @@ final class PlaceService
         return $this->dao->getById($id) ?? throw new ApiException('Place not found.', 404);
     }
 
-    public function create(array $data): array
+    public function create(array $data, int $actorUserId): array
     {
         Input::only($data, [
             'category_id', 'name', 'description', 'address', 'latitude', 'longitude',
@@ -31,10 +39,16 @@ final class PlaceService
         ]);
         Input::requireKeys($data, ['category_id', 'name', 'address']);
 
-        return $this->dao->create($this->validate($data));
+        $place = $this->dao->create($this->validate($data));
+        $this->logger->info('Entity created', [
+            'entity' => 'places',
+            'record_id' => (int) $place['id'],
+            'actor_user_id' => $actorUserId,
+        ]);
+        return $place;
     }
 
-    public function update(int $id, array $data, bool $replace = false): array
+    public function update(int $id, array $data, bool $replace, int $actorUserId): array
     {
         Input::only($data, [
             'category_id', 'name', 'description', 'address', 'latitude', 'longitude',
@@ -50,15 +64,26 @@ final class PlaceService
             throw new ApiException('At least one field is required.', 400);
         }
 
-        return $this->dao->update($id, $this->validate($data))
+        $place = $this->dao->update($id, $this->validate($data))
             ?? throw new ApiException('Place not found.', 404);
+        $this->logger->info('Entity updated', [
+            'entity' => 'places',
+            'record_id' => $id,
+            'actor_user_id' => $actorUserId,
+        ]);
+        return $place;
     }
 
-    public function delete(int $id): void
+    public function delete(int $id, int $actorUserId): void
     {
         if (!$this->dao->delete($id)) {
             throw new ApiException('Place not found.', 404);
         }
+        $this->logger->info('Entity deleted', [
+            'entity' => 'places',
+            'record_id' => $id,
+            'actor_user_id' => $actorUserId,
+        ]);
     }
 
     private function validate(array $data): array

@@ -8,7 +8,7 @@ use PDOStatement;
 
 abstract class BaseDAO
 {
-    private const TABLES = ['users', 'categories', 'places', 'events', 'reviews'];
+    private const TABLES = ['users', 'categories', 'places', 'events', 'reviews', 'favorites'];
 
     protected PDO $pdo;
     protected string $table;
@@ -58,7 +58,10 @@ abstract class BaseDAO
 
     public function getAll(): array
     {
-        $statement = $this->pdo->query(sprintf('SELECT * FROM `%s` ORDER BY `id` ASC', $this->table));
+        $statement = $this->execute(
+            sprintf('SELECT * FROM `%s` ORDER BY `id` ASC', $this->table),
+            []
+        );
         return $statement->fetchAll();
     }
 

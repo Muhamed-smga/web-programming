@@ -93,6 +93,27 @@ CREATE TABLE reviews (
     UNIQUE (user_id, place_id)
 );
 
+-- 6. FAVORITES TABLE
+
+CREATE TABLE favorites (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    place_id INT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (user_id)
+    REFERENCES users(id)
+    ON DELETE CASCADE
+    ON UPDATE CASCADE,
+
+    FOREIGN KEY (place_id)
+    REFERENCES places(id)
+    ON DELETE CASCADE
+    ON UPDATE CASCADE,
+
+    UNIQUE (user_id, place_id)
+);
+
 -- USERS
 
 INSERT INTO users (name, email, password_hash, role)

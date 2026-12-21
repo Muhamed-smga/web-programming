@@ -1,0 +1,32 @@
+<section class="container section-block py-5">
+  <div class="login-card card shadow-sm mx-auto">
+    <div class="card-body p-4">
+      <h1 class="h2 card-title text-center mb-4">Create your account</h1>
+      <div id="registerError" class="alert alert-danger d-none" role="alert" aria-live="assertive"></div>
+      <form id="registerForm" novalidate>
+        <div class="mb-3">
+          <label for="registerName" class="form-label">Name</label>
+          <input type="text" class="form-control" id="registerName" name="name" maxlength="100" autocomplete="name" aria-describedby="registerNameError" required />
+          <div class="invalid-feedback" id="registerNameError" aria-live="polite"></div>
+        </div>
+        <div class="mb-3">
+          <label for="registerEmail" class="form-label">Email</label>
+          <input type="email" class="form-control" id="registerEmail" name="email" maxlength="255" autocomplete="email" aria-describedby="registerEmailError" required />
+          <div class="invalid-feedback" id="registerEmailError" aria-live="polite"></div>
+        </div>
+        <div class="mb-3">
+          <label for="registerPassword" class="form-label">Password</label>
+          <input type="password" class="form-control" id="registerPassword" name="password" minlength="8" autocomplete="new-password" aria-describedby="registerPasswordError" required />
+          <div class="invalid-feedback" id="registerPasswordError" aria-live="polite"></div>
+        </div>
+        <div class="mb-3">
+          <label for="confirmPassword" class="form-label">Confirm password</label>
+          <input type="password" class="form-control" id="confirmPassword" name="confirm_password" minlength="8" autocomplete="new-password" aria-describedby="confirmPasswordError" required />
+          <div class="invalid-feedback" id="confirmPasswordError" aria-live="polite"></div>
+        </div>
+        <button type="submit" class="btn btn-dark-brown w-100" id="registerSubmit">Create account</button>
+      </form>
+      <p class="text-center mt-3 mb-0">Already registered? <a href="#login">Log in</a></p>
+    </div>
+  </div>
+</section>

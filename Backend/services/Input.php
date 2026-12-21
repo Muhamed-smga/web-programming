@@ -64,6 +64,23 @@ final class Input
         return $value;
     }
 
+    public static function queryPositiveInt(array $data, string $key): ?int
+    {
+        if (!array_key_exists($key, $data)) {
+            return null;
+        }
+
+        $value = $data[$key];
+        $parsed = (is_string($value) || is_int($value))
+            ? filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]])
+            : false;
+        if ($parsed === false) {
+            throw new ApiException(sprintf('The %s filter must be a positive integer.', $key), 400);
+        }
+
+        return (int) $parsed;
+    }
+
     public static function nullablePositiveInt(array $data, string $key): ?int
     {
         if (array_key_exists($key, $data) && $data[$key] === null) {

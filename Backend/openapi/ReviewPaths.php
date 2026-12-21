@@ -8,12 +8,27 @@ use OpenApi\Attributes as OA;
     path: '/reviews',
     tags: ['Reviews'],
     summary: 'List reviews',
+    parameters: [
+        new OA\Parameter(
+            name: 'place_id',
+            in: 'query',
+            schema: new OA\Schema(type: 'integer', minimum: 1),
+            example: 1
+        ),
+        new OA\Parameter(
+            name: 'user_id',
+            in: 'query',
+            schema: new OA\Schema(type: 'integer', minimum: 1),
+            example: 2
+        ),
+    ],
     responses: [
         new OA\Response(
             response: 200,
             description: 'Reviews returned.',
             content: new OA\JsonContent(ref: '#/components/schemas/ReviewListResponse')
         ),
+        new OA\Response(response: 400, ref: '#/components/responses/BadRequest'),
         new OA\Response(response: 500, ref: '#/components/responses/InternalServerError'),
     ]
 )]
@@ -54,6 +69,7 @@ use OpenApi\Attributes as OA;
         ),
         new OA\Response(response: 400, ref: '#/components/responses/BadRequest'),
         new OA\Response(response: 401, ref: '#/components/responses/Unauthorized'),
+        new OA\Response(response: 403, ref: '#/components/responses/Forbidden'),
         new OA\Response(response: 500, ref: '#/components/responses/InternalServerError'),
     ]
 )]

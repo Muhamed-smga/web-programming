@@ -1,65 +1,42 @@
 <?php
 
 use Sarajevo2B\Backend\Config\Database;
+use Sarajevo2B\Backend\DAO\AdminStatsDAO;
 use Sarajevo2B\Backend\DAO\CategoryDAO;
 use Sarajevo2B\Backend\DAO\EventDAO;
+use Sarajevo2B\Backend\DAO\FavoriteDAO;
 use Sarajevo2B\Backend\DAO\PlaceDAO;
 use Sarajevo2B\Backend\DAO\ReviewDAO;
 use Sarajevo2B\Backend\DAO\UserDAO;
 use Sarajevo2B\Backend\Middleware\AuthMiddleware;
+use Sarajevo2B\Backend\Middleware\ErrorHandlerMiddleware;
+use Sarajevo2B\Backend\Middleware\RequestLoggingMiddleware;
 use Sarajevo2B\Backend\Middleware\RoleMiddleware;
+use Sarajevo2B\Backend\Services\AdminStatsService;
+use Sarajevo2B\Backend\Services\AccessControlService;
 use Sarajevo2B\Backend\Services\ApiException;
 use Sarajevo2B\Backend\Services\AuthService;
 use Sarajevo2B\Backend\Services\CategoryService;
 use Sarajevo2B\Backend\Services\EventService;
+use Sarajevo2B\Backend\Services\FavoriteService;
 use Sarajevo2B\Backend\Services\ExternalApiService;
+use Sarajevo2B\Backend\Services\Logger;
 use Sarajevo2B\Backend\Services\PlaceService;
 use Sarajevo2B\Backend\Services\ReviewService;
 use Sarajevo2B\Backend\Services\UserService;
 
 require __DIR__ . '/vendor/autoload.php';
 
-Flight::map('error', static function (Throwable $exception): void {
-    if ($exception instanceof ApiException) {
-        Flight::jsonHalt(['error' => $exception->getMessage()], $exception->getStatus());
-        return;
-    }
-
-    if ($exception instanceof PDOException && $exception->getCode() === '23000') {
-        $driverCode = (int) ($exception->errorInfo[1] ?? 0);
-        if ($driverCode === 1062) {
-            Flight::jsonHalt(['error' => 'A record with the same unique value already exists.'], 400);
-            return;
-        }
-        if ($driverCode === 1452) {
-            Flight::jsonHalt(['error' => 'A referenced record does not exist.'], 400);
-            return;
-        }
-        if ($driverCode === 1451) {
-            Flight::jsonHalt(['error' => 'This record is still referenced and cannot be deleted.'], 400);
-            return;
-        }
-    }
-
-    if ($exception instanceof \InvalidArgumentException) {
-        Flight::jsonHalt(['error' => $exception->getMessage()], 400);
-        return;
-    }
-
-    error_log((string) $exception);
-    Flight::jsonHalt(['error' => 'An unexpected server error occurred.'], 500);
-});
-
-Flight::map('notFound', static function (): void {
-    Flight::json(['error' => 'Endpoint not found.'], 404);
-});
-
-Flight::map('methodNotFound', static function (): void {
-    Flight::jsonHalt(['error' => 'The HTTP method is not supported for this endpoint.'], 400);
-});
+$logger = new Logger(__DIR__ . '/logs');
+$requestLoggingMiddleware = new RequestLoggingMiddleware($logger);
+$errorHandlerMiddleware = new ErrorHandlerMiddleware($logger, $requestLoggingMiddleware);
+Flight::map('error', [$errorHandlerMiddleware, 'handle']);
+Flight::map('notFound', [$errorHandlerMiddleware, 'notFound']);
+Flight::map('methodNotFound', [$errorHandlerMiddleware, 'methodNotFound']);
 
 try {
     $config = require __DIR__ . '/config/config.php';
+    $logger->setDirectory((string) ($config['logging']['directory'] ?? (__DIR__ . '/logs')));
     $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
     $allowedOrigins = $config['cors']['allowed_origins'] ?? [];
     if (is_string($origin) && is_array($allowedOrigins) && in_array($origin, $allowedOrigins, true)) {
@@ -83,24 +60,24 @@ try {
     }
     $pdo = Database::connection($config);
 } catch (Throwable $exception) {
-    error_log((string) $exception);
-    http_response_code(500);
-    header('Content-Type: application/json; charset=utf-8');
-    echo json_encode(['error' => 'The API could not initialize. Check database and JWT configuration.']);
-    exit;
+    $errorHandlerMiddleware->handleInitializationFailure($exception);
 }
 
 $userDAO = new UserDAO($pdo);
-$userService = new UserService($userDAO);
-$authService = new AuthService($userDAO, $config['jwt']['secret'], (int) $config['jwt']['ttl']);
+$userService = new UserService($userDAO, $logger);
+$authService = new AuthService($userDAO, $config['jwt']['secret'], (int) $config['jwt']['ttl'], $logger);
 $authMiddleware = new AuthMiddleware($authService);
 $adminMiddleware = new RoleMiddleware('admin');
-$categoryService = new CategoryService(new CategoryDAO($pdo));
+$authenticatedRoleMiddleware = new RoleMiddleware(['admin', 'user']);
+$accessControlService = new AccessControlService();
+$categoryService = new CategoryService(new CategoryDAO($pdo), $logger);
 $placeDAO = new PlaceDAO($pdo);
-$placeService = new PlaceService($placeDAO);
-$eventService = new EventService(new EventDAO($pdo), $placeDAO);
-$reviewService = new ReviewService(new ReviewDAO($pdo), $placeDAO);
-$externalApiService = new ExternalApiService($config['external'] ?? []);
+$placeService = new PlaceService($placeDAO, $logger);
+$favoriteService = new FavoriteService(new FavoriteDAO($pdo), $logger);
+$eventService = new EventService(new EventDAO($pdo), $placeDAO, $logger);
+$reviewService = new ReviewService(new ReviewDAO($pdo), $placeDAO, $accessControlService, $logger);
+$adminStatsService = new AdminStatsService(new AdminStatsDAO($pdo));
+$externalApiService = new ExternalApiService($config['external'] ?? [], $logger);
 
 $readBody = static function (): array {
     $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
@@ -121,11 +98,14 @@ $readBody = static function (): array {
     return get_object_vars($decoded);
 };
 
-$route = static function (string $method, string $path, callable $handler, array $middleware = []): void {
+$route = static function (string $method, string $path, callable $handler, array $middleware = []) use (
+    $errorHandlerMiddleware
+): void {
     $registered = Flight::route($method . ' ' . $path, $handler);
     foreach ($middleware as $item) {
         $registered->addMiddleware($item);
     }
+    $registered->addMiddleware($errorHandlerMiddleware);
 };
 
 $json = static function ($data, int $status = 200): void {
@@ -145,12 +125,6 @@ $currentUser = static function (): array {
         throw new ApiException('Authentication is required.', 401);
     }
     return $user;
-};
-
-$isOwnerOrAdmin = static function (array $user, int $ownerId): void {
-    if ((int) $user['id'] !== $ownerId && $user['role'] !== 'admin') {
-        throw new ApiException('You are not authorized to modify this record.', 403);
-    }
 };
 
 $route('GET', '/api/health', static function () use ($json): void {
@@ -204,12 +178,37 @@ $route('POST', '/api/auth/login', static function () use ($readBody, $authServic
 
 $route('GET', '/api/me', static function () use ($currentUser, $json): void {
     $json($currentUser());
-}, [$authMiddleware]);
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
 
 $route('PATCH', '/api/me', static function () use ($currentUser, $readBody, $userService, $json): void {
     $user = $currentUser();
     $json($userService->update((int) $user['id'], $readBody(), false, (int) $user['id']));
-}, [$authMiddleware]);
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
+$route('GET', '/api/me/reviews', static function () use ($currentUser, $reviewService, $json): void {
+    $user = $currentUser();
+    $json($reviewService->getAll(['user_id' => (int) $user['id']]));
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
+$route('GET', '/api/me/favorites', static function () use ($currentUser, $favoriteService, $json): void {
+    $json($favoriteService->getForUser((int) $currentUser()['id']));
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
+$route('POST', '/api/me/favorites', static function () use (
+    $currentUser,
+    $readBody,
+    $favoriteService,
+    $json
+): void {
+    $result = $favoriteService->add((int) $currentUser()['id'], $readBody());
+    $json($result['favorite'], $result['created'] ? 201 : 200);
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
+$route('DELETE', '/api/me/favorites/@placeId:[A-Za-z0-9._~-]+', static function (string $rawPlaceId) use (
+    $id,
+    $currentUser,
+    $favoriteService,
+    $json
+): void {
+    $favoriteService->remove((int) $currentUser()['id'], $id($rawPlaceId));
+    $json(['message' => 'Favorite deleted successfully.']);
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
 
 $route('GET', '/api/categories', static function () use ($categoryService, $json): void {
     $json($categoryService->getAll());
@@ -217,77 +216,95 @@ $route('GET', '/api/categories', static function () use ($categoryService, $json
 $route('GET', '/api/categories/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $categoryService, $json): void {
     $json($categoryService->getById($id($rawId)));
 });
-$route('POST', '/api/categories', static function () use ($readBody, $categoryService, $json): void {
-    $json($categoryService->create($readBody()), 201);
+$route('POST', '/api/categories', static function () use ($currentUser, $readBody, $categoryService, $json): void {
+    $json($categoryService->create($readBody(), (int) $currentUser()['id']), 201);
 }, [$authMiddleware, $adminMiddleware]);
 foreach (['PUT', 'PATCH'] as $method) {
     $route($method, '/api/categories/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use (
         $id,
         $readBody,
+        $currentUser,
         $categoryService,
         $json,
         $method
     ): void {
-        $json($categoryService->update($id($rawId), $readBody(), $method === 'PUT'));
+        $json($categoryService->update(
+            $id($rawId),
+            $readBody(),
+            $method === 'PUT',
+            (int) $currentUser()['id']
+        ));
     }, [$authMiddleware, $adminMiddleware]);
 }
-$route('DELETE', '/api/categories/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $categoryService, $json): void {
-    $categoryService->delete($id($rawId));
+$route('DELETE', '/api/categories/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $currentUser, $categoryService, $json): void {
+    $categoryService->delete($id($rawId), (int) $currentUser()['id']);
     $json(['message' => 'Category deleted successfully.']);
 }, [$authMiddleware, $adminMiddleware]);
 
 $route('GET', '/api/places', static function () use ($placeService, $json): void {
-    $json($placeService->getAll());
+    $json($placeService->getAll($_GET));
 });
 $route('GET', '/api/places/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $placeService, $json): void {
     $json($placeService->getById($id($rawId)));
 });
-$route('POST', '/api/places', static function () use ($readBody, $placeService, $json): void {
-    $json($placeService->create($readBody()), 201);
+$route('POST', '/api/places', static function () use ($currentUser, $readBody, $placeService, $json): void {
+    $json($placeService->create($readBody(), (int) $currentUser()['id']), 201);
 }, [$authMiddleware, $adminMiddleware]);
 foreach (['PUT', 'PATCH'] as $method) {
     $route($method, '/api/places/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use (
         $id,
         $readBody,
+        $currentUser,
         $placeService,
         $json,
         $method
     ): void {
-        $json($placeService->update($id($rawId), $readBody(), $method === 'PUT'));
+        $json($placeService->update(
+            $id($rawId),
+            $readBody(),
+            $method === 'PUT',
+            (int) $currentUser()['id']
+        ));
     }, [$authMiddleware, $adminMiddleware]);
 }
-$route('DELETE', '/api/places/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $placeService, $json): void {
-    $placeService->delete($id($rawId));
+$route('DELETE', '/api/places/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $currentUser, $placeService, $json): void {
+    $placeService->delete($id($rawId), (int) $currentUser()['id']);
     $json(['message' => 'Place deleted successfully.']);
 }, [$authMiddleware, $adminMiddleware]);
 
 $route('GET', '/api/events', static function () use ($eventService, $json): void {
-    $json($eventService->getAll());
+    $json($eventService->getAll($_GET));
 });
 $route('GET', '/api/events/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $eventService, $json): void {
     $json($eventService->getById($id($rawId)));
 });
-$route('POST', '/api/events', static function () use ($readBody, $eventService, $json): void {
-    $json($eventService->create($readBody()), 201);
+$route('POST', '/api/events', static function () use ($currentUser, $readBody, $eventService, $json): void {
+    $json($eventService->create($readBody(), (int) $currentUser()['id']), 201);
 }, [$authMiddleware, $adminMiddleware]);
 foreach (['PUT', 'PATCH'] as $method) {
     $route($method, '/api/events/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use (
         $id,
         $readBody,
+        $currentUser,
         $eventService,
         $json,
         $method
     ): void {
-        $json($eventService->update($id($rawId), $readBody(), $method === 'PUT'));
+        $json($eventService->update(
+            $id($rawId),
+            $readBody(),
+            $method === 'PUT',
+            (int) $currentUser()['id']
+        ));
     }, [$authMiddleware, $adminMiddleware]);
 }
-$route('DELETE', '/api/events/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $eventService, $json): void {
-    $eventService->delete($id($rawId));
+$route('DELETE', '/api/events/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $currentUser, $eventService, $json): void {
+    $eventService->delete($id($rawId), (int) $currentUser()['id']);
     $json(['message' => 'Event deleted successfully.']);
 }, [$authMiddleware, $adminMiddleware]);
 
 $route('GET', '/api/reviews', static function () use ($reviewService, $json): void {
-    $json($reviewService->getAll());
+    $json($reviewService->getAll($_GET));
 });
 $route('GET', '/api/reviews/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $reviewService, $json): void {
     $json($reviewService->getById($id($rawId)));
@@ -295,69 +312,66 @@ $route('GET', '/api/reviews/@id:[A-Za-z0-9._~-]+', static function (string $rawI
 $route('POST', '/api/reviews', static function () use ($currentUser, $readBody, $reviewService, $json): void {
     $user = $currentUser();
     $json($reviewService->create((int) $user['id'], $readBody()), 201);
-}, [$authMiddleware]);
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
 $route('PUT', '/api/reviews/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use (
     $id,
     $currentUser,
     $readBody,
     $reviewService,
-    $isOwnerOrAdmin,
     $json
 ): void {
     $reviewId = $id($rawId);
     $user = $currentUser();
-    $review = $reviewService->getById($reviewId);
-    $isOwnerOrAdmin($user, (int) $review['user_id']);
+    $reviewService->getByIdForModification($reviewId, $user);
     $data = $readBody();
     \Sarajevo2B\Backend\Services\Input::requireKeys($data, ['rating', 'comment']);
-    $json($reviewService->update($reviewId, $data));
-}, [$authMiddleware]);
+    $json($reviewService->update($reviewId, $data, (int) $user['id']));
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
 $route('PATCH', '/api/reviews/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use (
     $id,
     $currentUser,
     $readBody,
     $reviewService,
-    $isOwnerOrAdmin,
     $json
 ): void {
     $reviewId = $id($rawId);
     $user = $currentUser();
-    $review = $reviewService->getById($reviewId);
-    $isOwnerOrAdmin($user, (int) $review['user_id']);
-    $json($reviewService->update($reviewId, $readBody()));
-}, [$authMiddleware]);
+    $reviewService->getByIdForModification($reviewId, $user);
+    $json($reviewService->update($reviewId, $readBody(), (int) $user['id']));
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
 $route('DELETE', '/api/reviews/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use (
     $id,
     $currentUser,
     $reviewService,
-    $isOwnerOrAdmin,
     $json
 ): void {
     $reviewId = $id($rawId);
     $user = $currentUser();
-    $review = $reviewService->getById($reviewId);
-    $isOwnerOrAdmin($user, (int) $review['user_id']);
-    $reviewService->delete($reviewId);
+    $reviewService->getByIdForModification($reviewId, $user);
+    $reviewService->delete($reviewId, (int) $user['id']);
     $json(['message' => 'Review deleted successfully.']);
-}, [$authMiddleware]);
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
 
 $route('GET', '/api/users', static function () use ($userService, $json): void {
     $json($userService->getAll());
 }, [$authMiddleware, $adminMiddleware]);
-$route('POST', '/api/users', static function () use ($readBody, $userService, $json): void {
-    $json($userService->createByAdmin($readBody()), 201);
+$route('GET', '/api/admin/stats', static function () use ($adminStatsService, $json): void {
+    $json($adminStatsService->getStats());
+}, [$authMiddleware, $adminMiddleware]);
+$route('POST', '/api/users', static function () use ($currentUser, $readBody, $userService, $json): void {
+    $json($userService->createByAdmin($readBody(), (int) $currentUser()['id']), 201);
 }, [$authMiddleware, $adminMiddleware]);
 $route('GET', '/api/users/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use (
     $id,
     $currentUser,
     $userService,
     $json,
-    $isOwnerOrAdmin
+    $accessControlService
 ): void {
     $userId = $id($rawId);
-    $isOwnerOrAdmin($currentUser(), $userId);
+    $accessControlService->assertOwnerOrAdmin($currentUser(), $userId);
     $json($userService->getById($userId));
-}, [$authMiddleware]);
+}, [$authMiddleware, $authenticatedRoleMiddleware]);
 foreach (['PUT', 'PATCH'] as $method) {
     $route($method, '/api/users/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use (
         $id,
@@ -365,12 +379,12 @@ foreach (['PUT', 'PATCH'] as $method) {
         $readBody,
         $userService,
         $json,
-        $isOwnerOrAdmin,
+        $accessControlService,
         $method
     ): void {
         $userId = $id($rawId);
         $user = $currentUser();
-        $isOwnerOrAdmin($user, $userId);
+        $accessControlService->assertOwnerOrAdmin($user, $userId);
         $json($userService->update(
             $userId,
             $readBody(),
@@ -378,10 +392,10 @@ foreach (['PUT', 'PATCH'] as $method) {
             (int) $user['id'],
             $method === 'PUT'
         ));
-    }, [$authMiddleware]);
+    }, [$authMiddleware, $authenticatedRoleMiddleware]);
 }
-$route('DELETE', '/api/users/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $userService, $json): void {
-    $userService->delete($id($rawId));
+$route('DELETE', '/api/users/@id:[A-Za-z0-9._~-]+', static function (string $rawId) use ($id, $currentUser, $userService, $json): void {
+    $userService->delete($id($rawId), (int) $currentUser()['id']);
     $json(['message' => 'User deleted successfully.']);
 }, [$authMiddleware, $adminMiddleware]);
 

@@ -1,9 +1,22 @@
 <?php
 
+use Firebase\JWT\JWT;
+
+require_once __DIR__ . '/../vendor/autoload.php';
+
 $baseUrl = rtrim(
     getenv('SARAJEVO2B_API_BASE_URL') ?: 'http://127.0.0.1:8000/api',
     '/'
 );
+$configPath = __DIR__ . '/../config/config.php';
+$runtimeConfig = is_file($configPath)
+    ? require $configPath
+    : require __DIR__ . '/../config/config.example.php';
+$logDirectory = (string) ($runtimeConfig['logging']['directory'] ?? (__DIR__ . '/../logs'));
+$infoLogPath = rtrim($logDirectory, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'info.log';
+$errorLogPath = rtrim($logDirectory, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'error.log';
+$infoLogStart = is_file($infoLogPath) ? (int) filesize($infoLogPath) : 0;
+$errorLogStart = is_file($errorLogPath) ? (int) filesize($errorLogPath) : 0;
 $failures = 0;
 $records = [
     'categories' => [],
@@ -96,7 +109,7 @@ function reportCase(
     ++$failures;
     $detail = $response['error'] !== ''
         ? $response['error']
-        : 'HTTP ' . $response['status'] . ' ' . substr($response['body'], 0, 180);
+        : 'HTTP ' . $response['status'] . ' response did not match the expected shape.';
     echo "[FAIL] {$name} (expected HTTP {$expectedStatus}; {$detail})\n";
     return false;
 }
@@ -143,6 +156,34 @@ function callCase(
 function jsonBody(array $data): string
 {
     return json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+}
+
+function base64UrlEncode(string $value): string
+{
+    return rtrim(strtr(base64_encode($value), '+/', '-_'), '=');
+}
+
+function reportUnauthorizedTokenCase(
+    string $name,
+    array $response,
+    string $expectedError
+): void {
+    reportCase($name, $response, 401);
+    reportCondition(
+        $name . ' uses the standard JSON 401 body',
+        $response['status'] === 401
+            && ($response['json'] ?? null) === ['error' => $expectedError]
+    );
+}
+
+function logContentsAfter(string $path, int $offset): string
+{
+    if (!is_file($path)) {
+        return '';
+    }
+
+    $contents = file_get_contents($path);
+    return is_string($contents) ? substr($contents, $offset) : '';
 }
 
 function trackRecord(array &$records, string $entity, array $response): ?int
@@ -237,7 +278,7 @@ callCase(
     400
 );
 
-$allowedOrigin = 'http://localhost';
+$allowedOrigin = 'http://localhost:5500';
 $disallowedOrigin = 'https://not-allowed.example';
 $allowedOriginNotFound = apiRequest(
     $baseUrl,
@@ -278,7 +319,7 @@ $allowedOriginUnauthorized = apiRequest(
     null,
     $allowedOrigin
 );
-reportCase('Allowed-origin unauthorized status', $allowedOriginUnauthorized, 401);
+reportCase('Protected route without token returns 401', $allowedOriginUnauthorized, 401);
 reportCondition(
     'Allowed origin receives CORS headers on 401',
     hasExpectedCorsHeaders($allowedOriginUnauthorized, $allowedOrigin)
@@ -352,6 +393,36 @@ callCase(
 );
 
 $smokeEmail = 'smoke-' . $runId . '@example.test';
+$roleRegistration = callCase(
+    $baseUrl,
+    'Registration rejects a supplied role',
+    'POST',
+    '/auth/register',
+    400,
+    null,
+    jsonBody([
+        'name' => 'Smoke Admin Attempt',
+        'email' => 'role-' . $smokeEmail,
+        'password' => 'SmokeUser123!',
+        'role' => 'admin',
+    ])
+);
+trackRecord($records, 'users', $roleRegistration);
+$shortPasswordRegistration = callCase(
+    $baseUrl,
+    'Registration rejects passwords shorter than 8 characters',
+    'POST',
+    '/auth/register',
+    400,
+    null,
+    jsonBody([
+        'name' => 'Short Password',
+        'email' => 'short-' . $smokeEmail,
+        'password' => '1234567',
+    ])
+);
+trackRecord($records, 'users', $shortPasswordRegistration);
+
 $registeredUser = callCase(
     $baseUrl,
     'Register a regular user',
@@ -359,26 +430,71 @@ $registeredUser = callCase(
     '/auth/register',
     201,
     null,
-    jsonBody(['name' => 'Smoke User', 'email' => $smokeEmail, 'password' => 'SmokeUser123!'])
+    jsonBody(['name' => 'Smoke User', 'email' => strtoupper($smokeEmail), 'password' => 'SmokeUser123!'])
 );
 $registeredUserId = trackRecord($records, 'users', $registeredUser);
-$userToken = (string) ($registeredUser['json']['data']['token'] ?? '');
-if ($registeredUserId === null && isset($registeredUser['json']['data']['id'])) {
-    $registeredUserId = (int) $registeredUser['json']['data']['id'];
-    $records['users'][] = $registeredUserId;
+$registeredUserData = is_array($registeredUser['json']['data'] ?? null)
+    ? $registeredUser['json']['data']
+    : [];
+reportCondition(
+    'Registration returns a lowercase-email regular user without password_hash',
+    ($registeredUserData['email'] ?? null) === $smokeEmail
+        && ($registeredUserData['role'] ?? null) === 'user'
+        && !array_key_exists('password_hash', $registeredUserData)
+);
+$userLogin = callCase(
+    $baseUrl,
+    'Login succeeds with case-normalized email',
+    'POST',
+    '/auth/login',
+    200,
+    null,
+    jsonBody(['email' => strtoupper($smokeEmail), 'password' => 'SmokeUser123!'])
+);
+$userLoginData = is_array($userLogin['json']['data'] ?? null)
+    ? $userLogin['json']['data']
+    : [];
+$publicUser = is_array($userLoginData['user'] ?? null) ? $userLoginData['user'] : [];
+$userToken = (string) ($userLoginData['token'] ?? '');
+callCase($baseUrl, 'Favorites list requires authentication', 'GET', '/me/favorites', 401);
+$initialFavorites = callCase(
+    $baseUrl,
+    'Authenticated user can list favorites',
+    'GET',
+    '/me/favorites',
+    200,
+    $userToken
+);
+reportCondition(
+    'New user favorites list is empty',
+    ($initialFavorites['json']['data'] ?? null) === []
+);
+$tokenParts = explode('.', $userToken);
+$tokenClaims = null;
+if (count($tokenParts) === 3) {
+    $payload = $tokenParts[1] . str_repeat('=', (4 - strlen($tokenParts[1]) % 4) % 4);
+    $decodedPayload = base64_decode(strtr($payload, '-_', '+/'), true);
+    $tokenClaims = $decodedPayload === false ? null : json_decode($decodedPayload, true);
 }
-if ($userToken === '') {
-    $userLogin = callCase(
-        $baseUrl,
-        'Login a regular user',
-        'POST',
-        '/auth/login',
-        200,
-        null,
-        jsonBody(['email' => $smokeEmail, 'password' => 'SmokeUser123!'])
-    );
-    $userToken = (string) ($userLogin['json']['data']['token'] ?? '');
-}
+reportCondition(
+    'Login returns expiry and public user fields',
+    $userToken !== ''
+        && is_int($userLoginData['expires_in'] ?? null)
+        && $userLoginData['expires_in'] > 0
+        && (int) ($publicUser['id'] ?? 0) > 0
+        && ($publicUser['name'] ?? null) === 'Smoke User'
+        && ($publicUser['email'] ?? null) === $smokeEmail
+        && ($publicUser['role'] ?? null) === 'user'
+        && !array_key_exists('password_hash', $publicUser)
+);
+reportCondition(
+    'JWT contains issuer, issued-at, expiry, and subject claims',
+    is_array($tokenClaims)
+        && ($tokenClaims['iss'] ?? null) === 'sarajevo2b'
+        && is_int($tokenClaims['iat'] ?? null)
+        && is_int($tokenClaims['exp'] ?? null)
+        && (string) ($tokenClaims['sub'] ?? '') === (string) ($publicUser['id'] ?? '')
+);
 $allowedOriginForbidden = apiRequest(
     $baseUrl,
     'GET',
@@ -393,7 +509,7 @@ reportCondition(
     'Allowed origin receives CORS headers on 403 from middleware',
     hasExpectedCorsHeaders($allowedOriginForbidden, $allowedOrigin)
 );
-callCase(
+$wrongPasswordLogin = callCase(
     $baseUrl,
     'Wrong password returns 401',
     'POST',
@@ -401,6 +517,117 @@ callCase(
     401,
     null,
     jsonBody(['email' => $smokeEmail, 'password' => 'WrongPassword123!'])
+);
+$wrongEmailLogin = callCase(
+    $baseUrl,
+    'Unknown email returns 401',
+    'POST',
+    '/auth/login',
+    401,
+    null,
+    jsonBody(['email' => 'missing-' . $smokeEmail, 'password' => 'SmokeUser123!'])
+);
+reportCondition(
+    'Wrong email and password share the same generic login error',
+    ($wrongPasswordLogin['json']['error'] ?? null) === 'Email or password is incorrect.'
+        && ($wrongEmailLogin['json']['error'] ?? null) === ($wrongPasswordLogin['json']['error'] ?? null)
+);
+callCase(
+    $baseUrl,
+    'Protected route rejects an invalid token with 401',
+    'GET',
+    '/me',
+    401,
+    'not-a-valid-token'
+);
+$invalidTokenResponse = apiRequest($baseUrl, 'GET', '/me', null, 'not-a-valid-token');
+reportCondition(
+    'Missing and invalid authentication use the same JSON error',
+    ($allowedOriginUnauthorized['json']['error'] ?? null)
+        === ($invalidTokenResponse['json']['error'] ?? null)
+        && $invalidTokenResponse['status'] === 401
+);
+$standardUnauthorizedError = (string) ($invalidTokenResponse['json']['error'] ?? '');
+$jwtInfoLogStart = is_file($infoLogPath) ? (int) filesize($infoLogPath) : 0;
+$jwtTestTokens = [];
+$validClaims = is_array($tokenClaims) ? $tokenClaims : [
+    'iss' => 'sarajevo2b',
+    'iat' => time(),
+    'exp' => time() + 300,
+    'sub' => (string) $registeredUserId,
+];
+
+if (count($tokenParts) === 3 && $userToken !== '') {
+    $tamperedClaims = $validClaims;
+    $tamperedClaims['sub'] = (string) ((int) ($validClaims['sub'] ?? 0) + 1);
+    $tamperedToken = $tokenParts[0] . '.'
+        . base64UrlEncode((string) json_encode($tamperedClaims, JSON_UNESCAPED_SLASHES))
+        . '.' . $tokenParts[2];
+    $jwtTestTokens[] = $tamperedToken;
+    reportUnauthorizedTokenCase(
+        'Modified JWT payload with original signature returns 401',
+        apiRequest($baseUrl, 'GET', '/me', null, $tamperedToken),
+        $standardUnauthorizedError
+    );
+}
+
+$jwtSecret = getenv('SARAJEVO2B_JWT_SECRET');
+$differentSecret = bin2hex(random_bytes(32));
+while (is_string($jwtSecret) && $jwtSecret !== '' && hash_equals($jwtSecret, $differentSecret)) {
+    $differentSecret = bin2hex(random_bytes(32));
+}
+$differentSecretToken = JWT::encode($validClaims, $differentSecret, 'HS256');
+$jwtTestTokens[] = $differentSecretToken;
+reportUnauthorizedTokenCase(
+    'JWT signed with a different secret returns 401',
+    apiRequest($baseUrl, 'GET', '/me', null, $differentSecretToken),
+    $standardUnauthorizedError
+);
+
+$noneHeader = base64UrlEncode((string) json_encode(['typ' => 'JWT', 'alg' => 'none']));
+$nonePayload = base64UrlEncode((string) json_encode($validClaims, JSON_UNESCAPED_SLASHES));
+$noneToken = $noneHeader . '.' . $nonePayload . '.';
+$jwtTestTokens[] = $noneToken;
+reportUnauthorizedTokenCase(
+    'JWT using alg none returns 401',
+    apiRequest($baseUrl, 'GET', '/me', null, $noneToken),
+    $standardUnauthorizedError
+);
+
+if (is_string($jwtSecret) && strlen($jwtSecret) >= 32) {
+    $expiredClaims = [
+        'iss' => 'sarajevo2b',
+        'iat' => time() - 120,
+        'exp' => time() - 60,
+        'sub' => (string) $registeredUserId,
+    ];
+    $expiredToken = JWT::encode($expiredClaims, $jwtSecret, 'HS256');
+    $jwtTestTokens[] = $expiredToken;
+    reportUnauthorizedTokenCase(
+        'Expired JWT returns 401',
+        apiRequest($baseUrl, 'GET', '/me', null, $expiredToken),
+        $standardUnauthorizedError
+    );
+} else {
+    echo "[SKIP] Expired JWT test requires SARAJEVO2B_JWT_SECRET in the test process.\n";
+}
+
+$jwtInfoLog = logContentsAfter($infoLogPath, $jwtInfoLogStart);
+preg_match_all(
+    '/"method":"GET","path":"\/api\/me","status":401,"user":"guest"/',
+    $jwtInfoLog,
+    $jwtRejectionEntries
+);
+reportCondition(
+    'JWT rejection requests appear as guest 401 entries in info.log',
+    count($jwtRejectionEntries[0]) >= count($jwtTestTokens)
+);
+reportCondition(
+    'JWT token strings do not appear in error.log',
+    ($errorLogAfterJwtTests = logContentsAfter($errorLogPath, $errorLogStart)) === ''
+        || !array_filter($jwtTestTokens, static function (string $token) use ($errorLogAfterJwtTests): bool {
+            return strpos($errorLogAfterJwtTests, $token) !== false;
+        })
 );
 callCase(
     $baseUrl,
@@ -423,6 +650,21 @@ callCase(
     $userToken,
     jsonBody(['name' => 'Smoke User Updated'])
 );
+callCase(
+    $baseUrl,
+    'User cannot escalate role through PATCH /me',
+    'PATCH',
+    '/me',
+    400,
+    $userToken,
+    jsonBody(['role' => 'admin'])
+);
+$afterRoleEscalation = apiRequest($baseUrl, 'GET', '/me', null, $userToken);
+reportCondition(
+    'Role escalation attempt leaves the user role unchanged',
+    $afterRoleEscalation['status'] === 200
+        && ($afterRoleEscalation['json']['data']['role'] ?? null) === 'user'
+);
 
 $categoryPayload = [
     'name' => 'Smoke Category ' . $runId,
@@ -438,6 +680,7 @@ $categoryCreate = callCase(
     jsonBody($categoryPayload)
 );
 $categoryId = trackRecord($records, 'categories', $categoryCreate);
+$categoryUpdate = $categoryCreate;
 
 callCase($baseUrl, 'Categories list returns 200', 'GET', '/categories', 200);
 if ($categoryId !== null) {
@@ -530,6 +773,18 @@ if ($categoryId !== null) {
     );
     callCase(
         $baseUrl,
+        'Categories regular user cannot PUT',
+        'PUT',
+        '/categories/' . $categoryId,
+        403,
+        $userToken,
+        jsonBody([
+            'name' => 'Unauthorized category edit',
+            'description' => 'Unauthorized category edit attempt',
+        ])
+    );
+    $categoryUpdate = callCase(
+        $baseUrl,
         'Categories update returns 200',
         'PUT',
         '/categories/' . $categoryId,
@@ -540,11 +795,19 @@ if ($categoryId !== null) {
             'description' => 'Updated temporary category',
         ])
     );
+    callCase(
+        $baseUrl,
+        'Categories regular user cannot DELETE',
+        'DELETE',
+        '/categories/' . $categoryId,
+        403,
+        $userToken
+    );
 }
 
 $placePayload = [
     'category_id' => $categoryId,
-    'name' => 'Smoke Place ' . $runId,
+    'name' => 'Smoke% Place ' . $runId,
     'address' => 'Sarajevo',
     'description' => 'Temporary API smoke-test place',
     'latitude' => 43.8563,
@@ -560,9 +823,171 @@ $placeCreate = callCase(
     jsonBody($placePayload)
 );
 $placeId = trackRecord($records, 'places', $placeCreate);
-callCase($baseUrl, 'Places list returns 200', 'GET', '/places', 200);
+$updatedPlaceName = 'Smoke Place Updated ' . $runId;
 if ($placeId !== null) {
-    callCase($baseUrl, 'Places get one returns 200', 'GET', '/places/' . $placeId, 200);
+    callCase(
+        $baseUrl,
+        'Favorites add requires authentication',
+        'POST',
+        '/me/favorites',
+        401,
+        null,
+        jsonBody(['place_id' => $placeId])
+    );
+    callCase(
+        $baseUrl,
+        'Adding a nonexistent favorite place returns 400',
+        'POST',
+        '/me/favorites',
+        400,
+        $userToken,
+        jsonBody(['place_id' => 2147483000]),
+        'application/json',
+        'The place does not exist.'
+    );
+    callCase(
+        $baseUrl,
+        'Favorites reject a supplied user ID',
+        'POST',
+        '/me/favorites',
+        400,
+        $userToken,
+        jsonBody(['place_id' => $placeId, 'user_id' => $registeredUserId])
+    );
+    $favoriteAdd = callCase(
+        $baseUrl,
+        'Favorite add returns 201',
+        'POST',
+        '/me/favorites',
+        201,
+        $userToken,
+        jsonBody(['place_id' => $placeId])
+    );
+    $favoriteData = $favoriteAdd['json']['data'] ?? [];
+    reportCondition(
+        'Favorite response includes joined place data',
+        (int) ($favoriteData['id'] ?? 0) === $placeId
+            && (int) ($favoriteData['place_id'] ?? 0) === $placeId
+            && ($favoriteData['name'] ?? null) === $placePayload['name']
+            && ($favoriteData['address'] ?? null) === $placePayload['address']
+            && ($favoriteData['category_name'] ?? null) === ($categoryUpdate['json']['data']['name'] ?? null)
+            && array_key_exists('average_rating', $favoriteData)
+            && ($favoriteData['average_rating'] ?? null) === null
+            && ($favoriteData['review_count'] ?? null) === 0
+    );
+    $duplicateFavorite = callCase(
+        $baseUrl,
+        'Duplicate favorite add returns existing record with 200',
+        'POST',
+        '/me/favorites',
+        200,
+        $userToken,
+        jsonBody(['place_id' => $placeId])
+    );
+    reportCondition(
+        'Duplicate favorite returns the existing place',
+        (int) ($duplicateFavorite['json']['data']['place_id'] ?? 0) === $placeId
+    );
+    $favoriteList = callCase($baseUrl, 'Favorites list returns 200', 'GET', '/me/favorites', 200, $userToken);
+    reportCondition(
+        'Favorites list contains the saved place once',
+        count($favoriteList['json']['data'] ?? []) === 1
+            && (int) ($favoriteList['json']['data'][0]['place_id'] ?? 0) === $placeId
+    );
+    callCase(
+        $baseUrl,
+        'Favorite removal requires authentication',
+        'DELETE',
+        '/me/favorites/' . $placeId,
+        401
+    );
+    callCase(
+        $baseUrl,
+        'Favorite remove returns 200',
+        'DELETE',
+        '/me/favorites/' . $placeId,
+        200,
+        $userToken,
+        null,
+        'application/json',
+        'Favorite deleted successfully.'
+    );
+    callCase(
+        $baseUrl,
+        'Removing a non-favorite returns 404',
+        'DELETE',
+        '/me/favorites/' . $placeId,
+        404,
+        $userToken,
+        null,
+        'application/json',
+        'Favorite not found.'
+    );
+    callCase(
+        $baseUrl,
+        'Favorite re-add returns 201 for cascade check',
+        'POST',
+        '/me/favorites',
+        201,
+        $userToken,
+        jsonBody(['place_id' => $placeId])
+    );
+}
+$placesList = apiRequest($baseUrl, 'GET', '/places');
+reportCase('Places list returns 200', $placesList, 200);
+$createdPlaceSummary = null;
+foreach (($placesList['json']['data'] ?? []) as $listedPlace) {
+    if ((int) ($listedPlace['id'] ?? 0) === $placeId) {
+        $createdPlaceSummary = $listedPlace;
+        break;
+    }
+}
+reportCondition(
+    'Place list includes category and empty-review summary',
+    is_array($createdPlaceSummary)
+        && ($createdPlaceSummary['category_name'] ?? null) === ($categoryUpdate['json']['data']['name'] ?? null)
+        && array_key_exists('average_rating', $createdPlaceSummary)
+        && $createdPlaceSummary['average_rating'] === null
+        && ($createdPlaceSummary['review_count'] ?? null) === 0
+);
+if ($placeId !== null && $categoryId !== null) {
+    $placesByCategory = apiRequest($baseUrl, 'GET', '/places?category_id=' . $categoryId);
+    reportCase('Places category filter returns 200', $placesByCategory, 200);
+    $placeSearch = apiRequest($baseUrl, 'GET', '/places?search=%25');
+    reportCase('Places escaped wildcard search returns 200', $placeSearch, 200);
+    reportCondition(
+        'Place filters select the matching record and escape LIKE wildcards',
+        count($placesByCategory['json']['data'] ?? []) === 1
+            && (int) ($placesByCategory['json']['data'][0]['id'] ?? 0) === $placeId
+            && count($placeSearch['json']['data'] ?? []) === 1
+            && (int) ($placeSearch['json']['data'][0]['id'] ?? 0) === $placeId
+    );
+}
+if ($placeId !== null) {
+    $placeDetails = callCase($baseUrl, 'Places get one returns 200', 'GET', '/places/' . $placeId, 200);
+    reportCondition(
+        'Place detail includes joined summary fields',
+        ($placeDetails['json']['data']['category_name'] ?? null) === ($categoryUpdate['json']['data']['name'] ?? null)
+            && array_key_exists('average_rating', $placeDetails['json']['data'] ?? [])
+            && ($placeDetails['json']['data']['review_count'] ?? null) === 0
+    );
+    callCase(
+        $baseUrl,
+        'Places regular user cannot PUT',
+        'PUT',
+        '/places/' . $placeId,
+        403,
+        $userToken,
+        jsonBody($placePayload)
+    );
+    callCase(
+        $baseUrl,
+        'Places regular user cannot DELETE',
+        'DELETE',
+        '/places/' . $placeId,
+        403,
+        $userToken
+    );
 }
 testInvalidIds($baseUrl, 'places');
 testMissingRecord($baseUrl, 'places');
@@ -625,7 +1050,7 @@ if ($placeId !== null && $categoryId !== null) {
         $adminToken,
         jsonBody([
             'category_id' => $categoryId,
-            'name' => 'Smoke Place Updated ' . $runId,
+            'name' => $updatedPlaceName,
             'description' => 'Updated temporary place',
             'address' => 'Sarajevo',
             'latitude' => 43.8563,
@@ -638,11 +1063,12 @@ if ($placeId !== null && $categoryId !== null) {
     );
 }
 
+$eventDate = date('Y-m-d', strtotime('+30 days'));
 $eventPayload = [
     'place_id' => $placeId,
     'title' => 'Smoke Event ' . $runId,
     'description' => 'Temporary API smoke-test event',
-    'event_date' => '2027-05-15',
+    'event_date' => $eventDate,
     'start_time' => '18:00',
     'end_time' => '19:00',
 ];
@@ -656,9 +1082,55 @@ $eventCreate = callCase(
     jsonBody($eventPayload)
 );
 $eventId = trackRecord($records, 'events', $eventCreate);
-callCase($baseUrl, 'Events list returns 200', 'GET', '/events', 200);
+$eventsList = apiRequest($baseUrl, 'GET', '/events');
+reportCase('Events list returns 200', $eventsList, 200);
+$createdEventSummary = null;
+foreach (($eventsList['json']['data'] ?? []) as $listedEvent) {
+    if ((int) ($listedEvent['id'] ?? 0) === $eventId) {
+        $createdEventSummary = $listedEvent;
+        break;
+    }
+}
 if ($eventId !== null) {
-    callCase($baseUrl, 'Events get one returns 200', 'GET', '/events/' . $eventId, 200);
+    $eventDetails = callCase($baseUrl, 'Events get one returns 200', 'GET', '/events/' . $eventId, 200);
+    reportCondition(
+        'Event list and detail include place name and address',
+        is_array($createdEventSummary)
+            && ($createdEventSummary['place_name'] ?? null) === $updatedPlaceName
+            && ($createdEventSummary['place_address'] ?? null) === 'Sarajevo'
+            && ($eventDetails['json']['data']['place_name'] ?? null) === $updatedPlaceName
+            && ($eventDetails['json']['data']['place_address'] ?? null) === 'Sarajevo'
+    );
+    $filteredEvents = apiRequest(
+        $baseUrl,
+        'GET',
+        '/events?date_from=' . rawurlencode($eventDate)
+            . '&place_id=' . (int) $placeId
+            . '&upcoming=1'
+    );
+    reportCase('Events date/place/upcoming filters return 200', $filteredEvents, 200);
+    reportCondition(
+        'Event filters return the matching future event',
+        count($filteredEvents['json']['data'] ?? []) === 1
+            && (int) ($filteredEvents['json']['data'][0]['id'] ?? 0) === $eventId
+    );
+    callCase(
+        $baseUrl,
+        'Events regular user cannot PUT',
+        'PUT',
+        '/events/' . $eventId,
+        403,
+        $userToken,
+        jsonBody($eventPayload)
+    );
+    callCase(
+        $baseUrl,
+        'Events regular user cannot DELETE',
+        'DELETE',
+        '/events/' . $eventId,
+        403,
+        $userToken
+    );
 }
 testInvalidIds($baseUrl, 'events');
 testMissingRecord($baseUrl, 'events');
@@ -733,7 +1205,7 @@ if ($eventId !== null) {
             'place_id' => $placeId,
             'title' => 'Smoke Event Updated ' . $runId,
             'description' => 'Updated temporary event',
-            'event_date' => '2027-05-16',
+            'event_date' => date('Y-m-d', strtotime('+31 days')),
             'start_time' => '18:00',
             'end_time' => '19:00',
             'image_url' => null,
@@ -782,9 +1254,53 @@ $reviewCreate = callCase(
     jsonBody($reviewPayload)
 );
 $reviewId = trackRecord($records, 'reviews', $reviewCreate);
-callCase($baseUrl, 'Reviews list returns 200', 'GET', '/reviews', 200);
+$reviewsList = apiRequest($baseUrl, 'GET', '/reviews');
+reportCase('Reviews list returns 200', $reviewsList, 200);
+$createdReviewSummary = null;
+foreach (($reviewsList['json']['data'] ?? []) as $listedReview) {
+    if ((int) ($listedReview['id'] ?? 0) === $reviewId) {
+        $createdReviewSummary = $listedReview;
+        break;
+    }
+}
+reportCondition(
+    'Review list includes reviewer and place names only',
+    is_array($createdReviewSummary)
+        && ($createdReviewSummary['user_name'] ?? null) === 'Smoke User Updated'
+        && ($createdReviewSummary['place_name'] ?? null) === $updatedPlaceName
+        && !array_key_exists('email', $createdReviewSummary)
+        && !array_key_exists('password_hash', $createdReviewSummary)
+);
+if ($placeId !== null && $registeredUserId !== null) {
+    $filteredReviews = apiRequest(
+        $baseUrl,
+        'GET',
+        '/reviews?place_id=' . $placeId . '&user_id=' . $registeredUserId
+    );
+    reportCase('Reviews place/user filters return 200', $filteredReviews, 200);
+    $ownReviews = callCase($baseUrl, 'GET /me/reviews', 'GET', '/me/reviews', 200, $userToken);
+    $ownReviewsMissingToken = callCase($baseUrl, 'GET /me/reviews requires authentication', 'GET', '/me/reviews', 401);
+    reportCondition(
+        'Review filters and personal review route return only the user’s review',
+        count($filteredReviews['json']['data'] ?? []) === 1
+            && (int) ($filteredReviews['json']['data'][0]['id'] ?? 0) === $reviewId
+            && count($ownReviews['json']['data'] ?? []) >= 1
+            && in_array($reviewId, array_map(
+                static function (array $review): int {
+                    return (int) ($review['id'] ?? 0);
+                },
+                $ownReviews['json']['data'] ?? []
+            ), true)
+            && $ownReviewsMissingToken['status'] === 401
+    );
+}
 if ($reviewId !== null) {
-    callCase($baseUrl, 'Reviews get one returns 200', 'GET', '/reviews/' . $reviewId, 200);
+    $reviewDetails = callCase($baseUrl, 'Reviews get one returns 200', 'GET', '/reviews/' . $reviewId, 200);
+    reportCondition(
+        'Review detail includes reviewer and place names',
+        ($reviewDetails['json']['data']['user_name'] ?? null) === 'Smoke User Updated'
+            && ($reviewDetails['json']['data']['place_name'] ?? null) === $updatedPlaceName
+    );
 }
 testInvalidIds($baseUrl, 'reviews');
 testMissingRecord($baseUrl, 'reviews');
@@ -843,7 +1359,14 @@ if ($reviewId !== null) {
         $userToken,
         jsonBody(['rating' => 4, 'comment' => 'Updated by owner'])
     );
-    callCase(
+    $updatedPlaceSummary = apiRequest($baseUrl, 'GET', '/places/' . $placeId);
+    reportCondition(
+        'Place rating aggregate reflects new review',
+        is_numeric($updatedPlaceSummary['json']['data']['average_rating'] ?? null)
+            && (float) $updatedPlaceSummary['json']['data']['average_rating'] === 4.0
+            && ($updatedPlaceSummary['json']['data']['review_count'] ?? null) === 1
+    );
+    $otherUserReviewEdit = callCase(
         $baseUrl,
         'Other user cannot edit review',
         'PATCH',
@@ -851,6 +1374,20 @@ if ($reviewId !== null) {
         403,
         $secondUserToken,
         jsonBody(['rating' => 3])
+    );
+    $otherUserMissingReviewEdit = callCase(
+        $baseUrl,
+        'Other user cannot distinguish a missing review',
+        'PATCH',
+        '/reviews/2147483000',
+        403,
+        $secondUserToken,
+        jsonBody(['rating' => 3])
+    );
+    reportCondition(
+        'Review ownership checks do not expose review existence',
+        ($otherUserReviewEdit['json']['error'] ?? null)
+            === ($otherUserMissingReviewEdit['json']['error'] ?? null)
     );
     callCase(
         $baseUrl,
@@ -870,6 +1407,27 @@ if ($reviewId !== null) {
         jsonBody(['rating' => 3])
     );
 }
+
+callCase($baseUrl, 'Admin stats requires authentication', 'GET', '/admin/stats', 401);
+callCase($baseUrl, 'Regular user cannot access admin stats', 'GET', '/admin/stats', 403, $userToken);
+$adminStatsResponse = callCase($baseUrl, 'Admin stats returns 200', 'GET', '/admin/stats', 200, $adminToken);
+$adminStats = $adminStatsResponse['json']['data'] ?? [];
+$statsCounts = $adminStats['counts'] ?? [];
+$recentReviews = $adminStats['recent_reviews'] ?? [];
+reportCondition(
+    'Admin stats includes all entity counts and recent enriched reviews',
+    is_array($statsCounts)
+        && count(array_filter(
+            ['users', 'places', 'categories', 'events', 'reviews'],
+            static function (string $key) use ($statsCounts): bool {
+                return isset($statsCounts[$key]) && is_int($statsCounts[$key]);
+            }
+        )) === 5
+        && is_array($recentReviews)
+        && count($recentReviews) <= 5
+        && ($reviewId === null
+            || (int) ($recentReviews[0]['id'] ?? 0) === $reviewId)
+);
 
 callCase($baseUrl, 'Users list returns 200', 'GET', '/users', 200, $adminToken);
 callCase($baseUrl, 'Users missing token returns 401', 'GET', '/users', 401);
@@ -1118,6 +1676,38 @@ foreach (array_reverse($records['places']) as $id) {
         'Places delete returns 200'
     );
 }
+if ($placeId !== null) {
+    $favoritesAfterPlaceDelete = callCase(
+        $baseUrl,
+        'Favorite is removed when its place is deleted',
+        'GET',
+        '/me/favorites',
+        200,
+        $userToken
+    );
+    reportCondition(
+        'Deleting a place cascades its favorite row',
+        count($favoritesAfterPlaceDelete['json']['data'] ?? []) === 0
+    );
+}
+if ($registeredUserId !== null && deleteTrackedRecord(
+    $baseUrl,
+    $records,
+    'users',
+    $registeredUserId,
+    'User deleted successfully.',
+    $adminToken,
+    'Delete registered user before token check'
+)) {
+    callCase(
+        $baseUrl,
+        'Token for deleted user returns 401',
+        'GET',
+        '/me',
+        401,
+        $userToken
+    );
+}
 foreach (array_reverse($records['categories']) as $id) {
     deleteTrackedRecord(
         $baseUrl,
@@ -1140,6 +1730,84 @@ foreach (array_reverse($records['users']) as $id) {
         'Clean up user ' . $id
     );
 }
+
+$weatherApiKey = (string) ($runtimeConfig['external']['weather_api_key'] ?? '');
+$weatherFailureResponse = null;
+if ($weatherApiKey === '') {
+    $weatherFailureResponse = callCase(
+        $baseUrl,
+        'Unconfigured weather service returns a logged HTTP 500',
+        'GET',
+        '/external/weather?lat=43.8563&lon=18.4131',
+        500
+    );
+}
+
+$logger = new \Sarajevo2B\Backend\Services\Logger($logDirectory);
+$logger->error('Smoke test forced error', [
+    'exception_class' => 'RuntimeException',
+    'exception_message' => 'Forced logging smoke-test error.',
+    'stack_trace' => 'Smoke test forced exception trace.',
+    'password' => 'smoke-test-password',
+    'token' => 'smoke-test-token',
+    'api_key' => 'smoke-test-api-key',
+]);
+$infoLog = logContentsAfter($infoLogPath, $infoLogStart);
+$errorLog = logContentsAfter($errorLogPath, $errorLogStart);
+$tokensToCheck = array_filter([
+    $userToken ?? '',
+    $adminToken ?? '',
+    $secondUserToken ?? '',
+    $adminBToken ?? '',
+    ...$jwtTestTokens,
+]);
+$secretsAbsent = strpos($infoLog . $errorLog, 'SmokeUser123!') === false
+    && strpos($infoLog . $errorLog, 'WrongPassword123!') === false
+    && strpos($infoLog . $errorLog, 'Admin123!') === false
+    && strpos($infoLog . $errorLog, 'User123!') === false
+    && strpos($infoLog . $errorLog, 'smoke-test-password') === false
+    && strpos($infoLog . $errorLog, 'smoke-test-token') === false
+    && strpos($infoLog . $errorLog, 'smoke-test-api-key') === false
+    && ($weatherApiKey === '' || strpos($infoLog . $errorLog, $weatherApiKey) === false);
+foreach ($tokensToCheck as $tokenToCheck) {
+    if (strpos($infoLog . $errorLog, $tokenToCheck) !== false) {
+        $secretsAbsent = false;
+        break;
+    }
+}
+reportCondition(
+    'INFO log records request, failed login, and authorization denial',
+    strpos($infoLog, '"path":"/api/auth/register","status":201') !== false
+        && strpos($infoLog, 'Login successful') !== false
+        && strpos($infoLog, 'Login failed') !== false
+        && strpos($infoLog, 'Authorization denied') !== false
+        && strpos(
+            $infoLog,
+            '"entity":"favorites","actor_user_id":' . $registeredUserId
+                . ',"user_id":' . $registeredUserId . ',"place_id":' . $placeId
+        ) !== false
+        && strpos(
+            $infoLog,
+            '"method":"OPTIONS","path":"/api/external/weather","status":204,"user":"guest"'
+        ) !== false
+        && $registeredUserId !== null
+        && strpos(
+            $infoLog,
+            '"path":"/api/users","status":403,"user":"' . $registeredUserId
+                . '","user_id":' . $registeredUserId
+        ) !== false
+);
+reportCondition(
+    'ERROR log records a forced error and logs contain no credentials or tokens',
+    strpos($errorLog, 'Smoke test forced error') !== false
+        && strpos($errorLog, '"exception_class":"RuntimeException"') !== false
+        && strpos($errorLog, '"stack_trace":"Smoke test forced exception trace."') !== false
+        && ($weatherFailureResponse === null
+            || ($weatherFailureResponse['status'] === 500
+                && strpos($errorLog, 'API request failed') !== false
+                && strpos($errorLog, '"stack_trace"') !== false))
+        && $secretsAbsent
+);
 
 echo $failures === 0
     ? "Smoke test completed: all cases passed.\n"

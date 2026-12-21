@@ -2,6 +2,7 @@
 
 use Sarajevo2B\Backend\Services\ApiException;
 use Sarajevo2B\Backend\Services\ExternalApiService;
+use Sarajevo2B\Backend\Services\Logger;
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -11,6 +12,9 @@ function assertWeatherTest(bool $condition, string $message): void
         throw new RuntimeException($message);
     }
 }
+
+$logDirectory = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'sarajevo2b-weather-' . bin2hex(random_bytes(6));
+$logger = new Logger($logDirectory);
 
 function expectWeatherException(
     callable $action,
@@ -45,7 +49,7 @@ $weatherJson = json_encode([
     'wind' => ['speed' => 3.2],
 ]);
 $requestDetails = [];
-$successService = new ExternalApiService($config, static function (
+$successService = new ExternalApiService($config, $logger, static function (
     string $url,
     int $connectTimeout,
     int $timeout
@@ -72,7 +76,7 @@ assertWeatherTest(
     'The provider request omitted expected query values or timeouts.'
 );
 
-$timeoutService = new ExternalApiService($config, static function (): array {
+$timeoutService = new ExternalApiService($config, $logger, static function (): array {
     return ['status' => 0, 'body' => '', 'error' => 'Connection timed out.'];
 });
 expectWeatherException(
@@ -84,7 +88,7 @@ expectWeatherException(
     'Network failures must return the expected HTTP 504 response.'
 );
 
-$notFoundService = new ExternalApiService($config, static function (): array {
+$notFoundService = new ExternalApiService($config, $logger, static function (): array {
     return ['status' => 404, 'body' => '', 'error' => ''];
 });
 expectWeatherException(
@@ -96,7 +100,7 @@ expectWeatherException(
     'Provider HTTP 404 must return the expected HTTP 502 response.'
 );
 
-$unauthorizedService = new ExternalApiService($config, static function (): array {
+$unauthorizedService = new ExternalApiService($config, $logger, static function (): array {
     return [
         'status' => 401,
         'body' => '{"message":"Invalid API key test-key"}',
@@ -123,7 +127,7 @@ assertWeatherTest(
     'Provider details or the API key leaked into the client error.'
 );
 
-$serverErrorService = new ExternalApiService($config, static function (): array {
+$serverErrorService = new ExternalApiService($config, $logger, static function (): array {
     return ['status' => 503, 'body' => '', 'error' => ''];
 });
 expectWeatherException(
@@ -135,7 +139,7 @@ expectWeatherException(
     'Other provider errors must return the expected HTTP 502 response.'
 );
 
-$invalidJsonService = new ExternalApiService($config, static function (): array {
+$invalidJsonService = new ExternalApiService($config, $logger, static function (): array {
     return ['status' => 200, 'body' => '{', 'error' => ''];
 });
 expectWeatherException(
@@ -147,7 +151,7 @@ expectWeatherException(
     'Invalid provider JSON must return the expected HTTP 502 response.'
 );
 
-$emptyResponseService = new ExternalApiService($config, static function (): array {
+$emptyResponseService = new ExternalApiService($config, $logger, static function (): array {
     return ['status' => 200, 'body' => '', 'error' => ''];
 });
 expectWeatherException(
@@ -159,7 +163,7 @@ expectWeatherException(
     'An empty provider response must return HTTP 502.'
 );
 
-$missingConfigService = new ExternalApiService(['weather_api_key' => '']);
+$missingConfigService = new ExternalApiService(['weather_api_key' => ''], $logger);
 expectWeatherException(
     static function () use ($missingConfigService): void {
         $missingConfigService->getWeather(43.8563, 18.4131);
@@ -168,5 +172,16 @@ expectWeatherException(
     'The weather service is not configured.',
     'Missing API configuration must return the expected HTTP 500 response.'
 );
+
+$errorLog = file_get_contents($logDirectory . DIRECTORY_SEPARATOR . 'error.log');
+assertWeatherTest(
+    is_string($errorLog)
+        && strpos($errorLog, '"provider_status":401') !== false
+        && strpos($errorLog, 'test-key') === false,
+    'Weather failures must log provider status without exposing the API key.'
+);
+@unlink($logDirectory . DIRECTORY_SEPARATOR . 'info.log');
+@unlink($logDirectory . DIRECTORY_SEPARATOR . 'error.log');
+@rmdir($logDirectory);
 
 echo "External weather service tests passed.\n";
