@@ -9,7 +9,7 @@ return [
         'password' => getenv('SARAJEVO2B_DB_PASSWORD') ?: '',
     ],
     'jwt' => [
-        'secret' => getenv('SARAJEVO2B_JWT_SECRET') ?: 'CHANGE_ME',
+        'secret' => getenv('SARAJEVO2B_JWT_SECRET') ?: '',
         'ttl' => 3600,
     ],
     'external' => [
@@ -19,6 +19,9 @@ return [
         'timeout' => 8,
     ],
     'cors' => [
-        'allowed_origins' => array_filter(array_map('trim', explode(',', getenv('SARAJEVO2B_CORS_ORIGINS') ?: 'http://localhost,http://127.0.0.1'))),
+        'allowed_origins' => array_filter(array_map('trim', explode(',', getenv('SARAJEVO2B_CORS_ORIGINS') ?: 'http://localhost:5500'))),
+    ],
+    'logging' => [
+        'directory' => getenv('SARAJEVO2B_LOG_DIR') ?: __DIR__ . '/../logs',
     ],
 ];

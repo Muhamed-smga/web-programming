@@ -136,6 +136,42 @@ openApiCheck(
         : 'Weather is missing response statuses: ' . implode(', ', $missingWeatherStatuses)
 );
 
+$favoriteListOperation = $document['paths']['/me/favorites']['get'] ?? null;
+$favoriteCreateOperation = $document['paths']['/me/favorites']['post'] ?? null;
+$favoriteDeleteOperation = $document['paths']['/me/favorites/{placeId}']['delete'] ?? null;
+$favoriteOperations = [
+    $favoriteListOperation,
+    $favoriteCreateOperation,
+    $favoriteDeleteOperation,
+];
+$favoriteOperationsProtected = $favoriteOperations !== [];
+foreach ($favoriteOperations as $operation) {
+    if (!is_array($operation) || ($operation['security'] ?? null) !== [['bearerAuth' => []]]) {
+        $favoriteOperationsProtected = false;
+        break;
+    }
+}
+openApiCheck(
+    $favoriteOperationsProtected,
+    'Favorite operations are documented and require bearer authentication'
+);
+openApiCheck(
+    is_array($favoriteCreateOperation)
+        && isset($favoriteCreateOperation['requestBody'])
+        && isset($favoriteCreateOperation['responses']['200'])
+        && isset($favoriteCreateOperation['responses']['201'])
+        && isset($favoriteCreateOperation['responses']['400'])
+        && isset($favoriteCreateOperation['responses']['401']),
+    'Favorite creation documents its body and duplicate, validation, and authentication responses'
+);
+openApiCheck(
+    is_array($favoriteDeleteOperation)
+        && isset($favoriteDeleteOperation['responses']['200'])
+        && isset($favoriteDeleteOperation['responses']['404'])
+        && isset($favoriteDeleteOperation['responses']['401']),
+    'Favorite deletion documents success, missing favorite, and authentication responses'
+);
+
 $indexPath = __DIR__ . '/../index.php';
 $source = file_get_contents($indexPath);
 if ($source === false) {

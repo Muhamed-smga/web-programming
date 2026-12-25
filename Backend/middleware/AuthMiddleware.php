@@ -17,9 +17,13 @@ final class AuthMiddleware
 
     public function before(array $params): void
     {
-        $header = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
-        if (!preg_match('/^Bearer\s+(\S+)$/i', $header, $matches)) {
-            throw new ApiException('A Bearer authentication token is required.', 401);
+        $header = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
+        if (!is_string($header) || trim($header) === '') {
+            $header = $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
+        }
+
+        if (!is_string($header) || !preg_match('/\ABearer[ \t]+(\S+)\z/i', $header, $matches)) {
+            throw new ApiException('The authentication token is invalid or expired.', 401);
         }
 
         Flight::set('currentUser', $this->auth->authenticate($matches[1]));

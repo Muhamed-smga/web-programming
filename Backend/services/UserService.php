@@ -3,26 +3,29 @@
 namespace Sarajevo2B\Backend\Services;
 
 use Sarajevo2B\Backend\DAO\UserDAO;
+use Throwable;
 
 final class UserService
 {
     private UserDAO $dao;
+    private Logger $logger;
 
-    public function __construct(UserDAO $dao)
+    public function __construct(UserDAO $dao, Logger $logger)
     {
         $this->dao = $dao;
+        $this->logger = $logger;
     }
 
     public function register(array $data): array
     {
         Input::only($data, ['name', 'email', 'password']);
-        return $this->create($data, false);
+        return $this->create($data, false, null);
     }
 
-    public function createByAdmin(array $data): array
+    public function createByAdmin(array $data, int $actorUserId): array
     {
         Input::only($data, ['name', 'email', 'password', 'role']);
-        return $this->create($data, true);
+        return $this->create($data, true, $actorUserId);
     }
 
     public function getAll(): array
@@ -66,34 +69,82 @@ final class UserService
             unset($changes['password']);
         }
 
-        try {
-            $user = $this->dao->update($id, $changes);
-        } catch (\PDOException $exception) {
-            $this->throwIfDuplicateEmail($exception);
-            throw $exception;
-        }
-        if ($user === null) {
-            throw new ApiException('User not found.', 404);
+        $roleTransaction = array_key_exists('role', $changes);
+        if ($roleTransaction) {
+            $this->dao->beginTransaction();
         }
 
+        try {
+            if ($roleTransaction) {
+                $adminIds = $this->dao->getAdminIdsForUpdate();
+                $existingUser = $this->dao->getById($id);
+                if ($existingUser === null) {
+                    throw new ApiException('User not found.', 404);
+                }
+                if ($existingUser['role'] === 'admin'
+                    && $changes['role'] === 'user'
+                    && count($adminIds) <= 1) {
+                    throw new ApiException('The last administrator cannot be demoted.', 400);
+                }
+            }
+
+            $user = $this->dao->update($id, $changes);
+            if ($user === null) {
+                throw new ApiException('User not found.', 404);
+            }
+            if ($roleTransaction) {
+                $this->dao->commit();
+            }
+        } catch (\PDOException $exception) {
+            if ($roleTransaction) {
+                $this->dao->rollBack();
+            }
+            $this->throwIfDuplicateEmail($exception);
+            throw $exception;
+        } catch (Throwable $exception) {
+            if ($roleTransaction) {
+                $this->dao->rollBack();
+            }
+            throw $exception;
+        }
+
+        $this->logger->info('User updated', [
+            'entity' => 'users',
+            'record_id' => (int) $user['id'],
+            'actor_user_id' => $actorId,
+        ]);
         return $this->withoutPasswordHash($user);
     }
 
-    public function delete(int $id): void
+    public function delete(int $id, int $actorUserId): void
     {
-        $user = $this->dao->getById($id);
-        if ($user === null) {
-            throw new ApiException('User not found.', 404);
+        $this->dao->beginTransaction();
+        try {
+            $adminIds = $this->dao->getAdminIdsForUpdate();
+            $user = $this->dao->getById($id);
+            if ($user === null) {
+                throw new ApiException('User not found.', 404);
+            }
+            if ($user['role'] === 'admin' && count($adminIds) <= 1) {
+                throw new ApiException('The last administrator cannot be deleted.', 400);
+            }
+            if (!$this->dao->delete($id)) {
+                throw new ApiException('User not found.', 404);
+            }
+            $this->dao->commit();
+        } catch (Throwable $exception) {
+            $this->dao->rollBack();
+            throw $exception;
         }
-        if ($user['role'] === 'admin' && $this->dao->countAdmins() <= 1) {
-            throw new ApiException('The last administrator cannot be deleted.', 400);
-        }
-        if (!$this->dao->delete($id)) {
-            throw new ApiException('User not found.', 404);
-        }
+
+        $this->logger->info('User deleted', [
+            'entity' => 'users',
+            'record_id' => $id,
+            'actor_user_id' => $actorUserId,
+        ]);
     }
 
-    private function create(array $data, bool $allowRole): array
+    private function create(array $data, bool $allowRole, ?int $actorUserId): array
     {
         Input::requireKeys($data, ['name', 'email', 'password']);
         $fields = $this->validateUserFields($data, $allowRole);
@@ -103,7 +154,13 @@ final class UserService
         unset($fields['password']);
 
         try {
-            return $this->withoutPasswordHash($this->dao->create($fields));
+            $user = $this->dao->create($fields);
+            $this->logger->info($allowRole ? 'User created' : 'User registered', [
+                'entity' => 'users',
+                'record_id' => (int) $user['id'],
+                'actor_user_id' => $actorUserId,
+            ]);
+            return $this->withoutPasswordHash($user);
         } catch (\PDOException $exception) {
             $this->throwIfDuplicateEmail($exception);
             throw $exception;
@@ -125,7 +182,7 @@ final class UserService
         }
         if (array_key_exists('password', $data)) {
             $password = $data['password'];
-            if (!is_string($password) || strlen($password) < 8 || strlen($password) > 255) {
+            if (!is_string($password) || mb_strlen($password) < 8 || mb_strlen($password) > 255) {
                 throw new ApiException('The password must contain between 8 and 255 characters.', 400);
             }
             $fields['password'] = $password;

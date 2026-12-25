@@ -8,7 +8,7 @@ use OpenApi\Attributes as OA;
     path: '/auth/register',
     tags: ['Auth'],
     summary: 'Register a regular user',
-    description: 'Public registration always creates a regular user. Email addresses must be unique.',
+    description: 'Public registration accepts only name, email, and password and always creates a regular user. Email addresses must be unique.',
     requestBody: new OA\RequestBody(
         required: true,
         content: new OA\JsonContent(
@@ -30,7 +30,7 @@ use OpenApi\Attributes as OA;
     path: '/auth/login',
     tags: ['Auth'],
     summary: 'Log in',
-    description: 'Returns a JWT and public user details. Incorrect credentials return 401.',
+    description: 'Returns a JWT, its lifetime in seconds, and public user details. Incorrect credentials return the same generic 401 response.',
     requestBody: new OA\RequestBody(
         required: true,
         content: new OA\JsonContent(

@@ -9,21 +9,44 @@ final class ReviewService
 {
     private ReviewDAO $dao;
     private PlaceDAO $placeDAO;
+    private AccessControlService $accessControl;
+    private Logger $logger;
 
-    public function __construct(ReviewDAO $dao, PlaceDAO $placeDAO)
-    {
+    public function __construct(
+        ReviewDAO $dao,
+        PlaceDAO $placeDAO,
+        AccessControlService $accessControl,
+        Logger $logger
+    ) {
         $this->dao = $dao;
         $this->placeDAO = $placeDAO;
+        $this->accessControl = $accessControl;
+        $this->logger = $logger;
     }
 
-    public function getAll(): array
+    public function getAll(array $filters = []): array
     {
-        return $this->dao->getAll();
+        $placeId = Input::queryPositiveInt($filters, 'place_id');
+        $userId = Input::queryPositiveInt($filters, 'user_id');
+        return $this->dao->getFiltered($placeId, $userId);
     }
 
     public function getById(int $id): array
     {
         return $this->dao->getById($id) ?? throw new ApiException('Review not found.', 404);
+    }
+
+    public function getByIdForModification(int $id, array $user): array
+    {
+        $review = $this->dao->getById($id);
+        $ownerId = $review === null ? null : (int) $review['user_id'];
+        $this->accessControl->assertOwnerOrAdmin($user, $ownerId);
+
+        if ($review === null) {
+            throw new ApiException('Review not found.', 404);
+        }
+
+        return $review;
     }
 
     public function create(int $userId, array $data): array
@@ -40,7 +63,13 @@ final class ReviewService
         $validated['user_id'] = $userId;
 
         try {
-            return $this->dao->create($validated);
+            $review = $this->dao->create($validated);
+            $this->logger->info('Entity created', [
+                'entity' => 'reviews',
+                'record_id' => (int) $review['id'],
+                'actor_user_id' => $userId,
+            ]);
+            return $review;
         } catch (\PDOException $exception) {
             $driverCode = (int) ($exception->errorInfo[1] ?? 0);
             if ((string) $exception->getCode() === '23000' && $driverCode === 1062) {
@@ -51,7 +80,7 @@ final class ReviewService
         }
     }
 
-    public function update(int $id, array $data): array
+    public function update(int $id, array $data, int $actorUserId): array
     {
         Input::only($data, ['rating', 'comment']);
         if ($data === []) {
@@ -59,15 +88,26 @@ final class ReviewService
         }
         $validated = $this->validate($data);
 
-        return $this->dao->update($id, $validated)
+        $review = $this->dao->update($id, $validated)
             ?? throw new ApiException('Review not found.', 404);
+        $this->logger->info('Entity updated', [
+            'entity' => 'reviews',
+            'record_id' => $id,
+            'actor_user_id' => $actorUserId,
+        ]);
+        return $review;
     }
 
-    public function delete(int $id): void
+    public function delete(int $id, int $actorUserId): void
     {
         if (!$this->dao->delete($id)) {
             throw new ApiException('Review not found.', 404);
         }
+        $this->logger->info('Entity deleted', [
+            'entity' => 'reviews',
+            'record_id' => $id,
+            'actor_user_id' => $actorUserId,
+        ]);
     }
 
     private function validate(array $data): array

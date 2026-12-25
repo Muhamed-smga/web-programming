@@ -9,16 +9,28 @@ final class EventService
 {
     private EventDAO $dao;
     private PlaceDAO $placeDAO;
+    private Logger $logger;
 
-    public function __construct(EventDAO $dao, PlaceDAO $placeDAO)
+    public function __construct(EventDAO $dao, PlaceDAO $placeDAO, Logger $logger)
     {
         $this->dao = $dao;
         $this->placeDAO = $placeDAO;
+        $this->logger = $logger;
     }
 
-    public function getAll(): array
+    public function getAll(array $filters = []): array
     {
-        return $this->dao->getAll();
+        $dateFrom = Input::date($filters, 'date_from');
+        $placeId = Input::queryPositiveInt($filters, 'place_id');
+        $upcoming = false;
+        if (array_key_exists('upcoming', $filters)) {
+            if (!is_string($filters['upcoming']) || !in_array($filters['upcoming'], ['0', '1'], true)) {
+                throw new ApiException('The upcoming filter must be 0 or 1.', 400);
+            }
+            $upcoming = $filters['upcoming'] === '1';
+        }
+
+        return $this->dao->getFiltered($dateFrom, $placeId, $upcoming);
     }
 
     public function getById(int $id): array
@@ -26,7 +38,7 @@ final class EventService
         return $this->dao->getById($id) ?? throw new ApiException('Event not found.', 404);
     }
 
-    public function create(array $data): array
+    public function create(array $data, int $actorUserId): array
     {
         Input::only($data, ['place_id', 'title', 'description', 'event_date', 'start_time', 'end_time', 'image_url']);
         Input::requireKeys($data, ['title', 'event_date']);
@@ -34,10 +46,16 @@ final class EventService
         $validated = $this->validate($data);
         $this->validatePlace($validated);
 
-        return $this->dao->create($validated);
+        $event = $this->dao->create($validated);
+        $this->logger->info('Entity created', [
+            'entity' => 'events',
+            'record_id' => (int) $event['id'],
+            'actor_user_id' => $actorUserId,
+        ]);
+        return $event;
     }
 
-    public function update(int $id, array $data, bool $replace = false): array
+    public function update(int $id, array $data, bool $replace, int $actorUserId): array
     {
         Input::only($data, ['place_id', 'title', 'description', 'event_date', 'start_time', 'end_time', 'image_url']);
         if ($replace) {
@@ -57,14 +75,25 @@ final class EventService
             array_key_exists('end_time', $changes) ? $changes['end_time'] : $existing['end_time']
         );
 
-        return $this->dao->update($id, $changes) ?? throw new ApiException('Event not found.', 404);
+        $event = $this->dao->update($id, $changes) ?? throw new ApiException('Event not found.', 404);
+        $this->logger->info('Entity updated', [
+            'entity' => 'events',
+            'record_id' => $id,
+            'actor_user_id' => $actorUserId,
+        ]);
+        return $event;
     }
 
-    public function delete(int $id): void
+    public function delete(int $id, int $actorUserId): void
     {
         if (!$this->dao->delete($id)) {
             throw new ApiException('Event not found.', 404);
         }
+        $this->logger->info('Entity deleted', [
+            'entity' => 'events',
+            'record_id' => $id,
+            'actor_user_id' => $actorUserId,
+        ]);
     }
 
     private function validate(array $data): array

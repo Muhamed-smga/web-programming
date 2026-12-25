@@ -1,0 +1,62 @@
+<section class="page-banner">
+  <div class="container">
+    <p class="eyebrow light-eyebrow">Administration</p>
+    <h1>Admin Panel</h1>
+    <p>Manage places, categories, events, reviews, and user accounts.</p>
+  </div>
+</section>
+<section class="container section-block py-5" id="adminView">
+  <div class="nav nav-pills flex-wrap gap-2 mb-4" role="tablist" aria-label="Admin sections">
+    <button class="nav-link active" type="button" role="tab" id="admin-tab-overview" aria-controls="admin-panel-overview" aria-selected="true" data-admin-tab="overview">Overview</button>
+    <button class="nav-link" type="button" role="tab" id="admin-tab-places" aria-controls="admin-panel-places" aria-selected="false" data-admin-tab="places">Places</button>
+    <button class="nav-link" type="button" role="tab" id="admin-tab-categories" aria-controls="admin-panel-categories" aria-selected="false" data-admin-tab="categories">Categories</button>
+    <button class="nav-link" type="button" role="tab" id="admin-tab-events" aria-controls="admin-panel-events" aria-selected="false" data-admin-tab="events">Events</button>
+    <button class="nav-link" type="button" role="tab" id="admin-tab-reviews" aria-controls="admin-panel-reviews" aria-selected="false" data-admin-tab="reviews">Reviews</button>
+    <button class="nav-link" type="button" role="tab" id="admin-tab-users" aria-controls="admin-panel-users" aria-selected="false" data-admin-tab="users">Users</button>
+  </div>
+
+  <div class="tab-content">
+    <section class="tab-pane fade show active" id="admin-panel-overview" role="tabpanel" aria-labelledby="admin-tab-overview">
+      <div id="adminStatsError" class="alert alert-danger d-none" role="alert"></div>
+      <div class="row g-3 mb-5">
+        <div class="col-6 col-lg"><div class="toolbar h-100"><p class="eyebrow">Users</p><p class="display-6 fw-bold mb-0" id="admin-users-count">0</p></div></div>
+        <div class="col-6 col-lg"><div class="toolbar h-100"><p class="eyebrow">Places</p><p class="display-6 fw-bold mb-0" id="admin-places-count">0</p></div></div>
+        <div class="col-6 col-lg"><div class="toolbar h-100"><p class="eyebrow">Categories</p><p class="display-6 fw-bold mb-0" id="admin-categories-count">0</p></div></div>
+        <div class="col-6 col-lg"><div class="toolbar h-100"><p class="eyebrow">Events</p><p class="display-6 fw-bold mb-0" id="admin-events-count">0</p></div></div>
+        <div class="col-6 col-lg"><div class="toolbar h-100"><p class="eyebrow">Reviews</p><p class="display-6 fw-bold mb-0" id="admin-reviews-count">0</p></div></div>
+      </div>
+      <h2 class="h3 mb-3">Recent reviews</h2>
+      <div class="table-responsive">
+        <table class="table table-hover align-middle">
+          <thead><tr><th scope="col">Place</th><th scope="col">User</th><th scope="col">Rating</th><th scope="col">Comment</th></tr></thead>
+          <tbody id="adminRecentReviewsBody" aria-live="polite"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="tab-pane fade" id="admin-panel-places" role="tabpanel" aria-labelledby="admin-tab-places">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3"><h2 class="h3 mb-0">Places</h2><button class="btn btn-dark-brown" type="button" data-admin-add="places">Add place</button></div>
+      <div class="table-responsive"><table class="table table-hover align-middle"><thead><tr><th scope="col">Name</th><th scope="col">Category</th><th scope="col">Address</th><th scope="col">Rating</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="admin-places-rows" aria-live="polite"></tbody></table></div>
+    </section>
+
+    <section class="tab-pane fade" id="admin-panel-categories" role="tabpanel" aria-labelledby="admin-tab-categories">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3"><h2 class="h3 mb-0">Categories</h2><button class="btn btn-dark-brown" type="button" data-admin-add="categories">Add category</button></div>
+      <div class="table-responsive"><table class="table table-hover align-middle"><thead><tr><th scope="col">Name</th><th scope="col">Description</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="admin-categories-rows" aria-live="polite"></tbody></table></div>
+    </section>
+
+    <section class="tab-pane fade" id="admin-panel-events" role="tabpanel" aria-labelledby="admin-tab-events">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3"><h2 class="h3 mb-0">Events</h2><button class="btn btn-dark-brown" type="button" data-admin-add="events">Add event</button></div>
+      <div class="table-responsive"><table class="table table-hover align-middle"><thead><tr><th scope="col">Title</th><th scope="col">Place</th><th scope="col">Date</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="admin-events-rows" aria-live="polite"></tbody></table></div>
+    </section>
+
+    <section class="tab-pane fade" id="admin-panel-reviews" role="tabpanel" aria-labelledby="admin-tab-reviews">
+      <h2 class="h3 mb-3">Reviews</h2>
+      <div class="table-responsive"><table class="table table-hover align-middle"><thead><tr><th scope="col">Place</th><th scope="col">User</th><th scope="col">Rating</th><th scope="col">Comment</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="admin-reviews-rows" aria-live="polite"></tbody></table></div>
+    </section>
+
+    <section class="tab-pane fade" id="admin-panel-users" role="tabpanel" aria-labelledby="admin-tab-users">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3"><h2 class="h3 mb-0">Users</h2><button class="btn btn-dark-brown" type="button" data-admin-add="users">Add user</button></div>
+      <div class="table-responsive"><table class="table table-hover align-middle"><thead><tr><th scope="col">Name</th><th scope="col">Email</th><th scope="col">Role</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="admin-users-rows" aria-live="polite"></tbody></table></div>
+    </section>
+  </div>
+</section>

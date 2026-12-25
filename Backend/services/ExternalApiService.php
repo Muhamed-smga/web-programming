@@ -8,10 +8,12 @@ final class ExternalApiService
 {
     private array $config;
     private Closure $httpRequest;
+    private Logger $logger;
 
-    public function __construct(array $config, ?callable $httpRequest = null)
+    public function __construct(array $config, Logger $logger, ?callable $httpRequest = null)
     {
         $this->config = $config;
+        $this->logger = $logger;
         $this->httpRequest = $httpRequest === null
             ? Closure::fromCallable([$this, 'performRequest'])
             : Closure::fromCallable($httpRequest);
@@ -21,6 +23,7 @@ final class ExternalApiService
     {
         $apiKey = trim((string) ($this->config['weather_api_key'] ?? ''));
         if ($apiKey === '') {
+            $this->logProviderFailure(null, 'missing_configuration');
             throw new ApiException('The weather service is not configured.', 500);
         }
 
@@ -35,31 +38,41 @@ final class ExternalApiService
             'units' => 'metric',
             'appid' => $apiKey,
         ]);
-        $response = ($this->httpRequest)(
-            $url,
-            (int) ($this->config['connect_timeout'] ?? 3),
-            (int) ($this->config['timeout'] ?? 8)
-        );
+        try {
+            $response = ($this->httpRequest)(
+                $url,
+                (int) ($this->config['connect_timeout'] ?? 3),
+                (int) ($this->config['timeout'] ?? 8)
+            );
+        } catch (\Throwable $exception) {
+            $this->logProviderFailure(0, 'transport_exception');
+            throw new ApiException('The weather service could not be reached.', 504);
+        }
 
         $status = (int) ($response['status'] ?? 0);
         if (!empty($response['error']) || $status === 0) {
+            $this->logProviderFailure($status, 'transport_failure');
             throw new ApiException('The weather service could not be reached.', 504);
         }
 
         $body = (string) ($response['body'] ?? '');
-        if ($status === 401) {
-            $this->logUnauthorizedResponse($body, $apiKey);
-        }
         if ($status < 200 || $status >= 300) {
+            $this->logProviderFailure($status, 'provider_http_error');
             throw new ApiException('The weather service returned an error.', 502);
         }
 
         $weather = json_decode($body, true);
         if (trim($body) === '' || json_last_error() !== JSON_ERROR_NONE || !is_array($weather)) {
+            $this->logProviderFailure($status, 'invalid_json');
             throw new ApiException('The weather service returned an invalid response.', 502);
         }
 
-        return $this->mapWeatherResponse($weather);
+        try {
+            return $this->mapWeatherResponse($weather);
+        } catch (ApiException $exception) {
+            $this->logProviderFailure($status, 'invalid_payload');
+            throw $exception;
+        }
     }
 
     private function performRequest(string $url, int $connectTimeout, int $timeout): array
@@ -86,20 +99,13 @@ final class ExternalApiService
         ];
     }
 
-    private function logUnauthorizedResponse(string $body, string $apiKey): void
+    private function logProviderFailure(?int $status, string $failure): void
     {
-        $providerResponse = json_decode($body, true);
-        $reason = is_array($providerResponse) && is_string($providerResponse['message'] ?? null)
-            ? trim($providerResponse['message'])
-            : '';
-        if ($reason === '') {
-            $reason = 'The provider rejected the weather request.';
-        }
-        if ($apiKey !== '') {
-            $reason = str_replace($apiKey, '[redacted]', $reason);
-        }
-
-        error_log('OpenWeatherMap returned HTTP 401: ' . $reason);
+        $this->logger->error('Weather provider request failed', [
+            'provider' => 'OpenWeatherMap',
+            'provider_status' => $status,
+            'failure' => $failure,
+        ]);
     }
 
     private function mapWeatherResponse(array $weather): array
